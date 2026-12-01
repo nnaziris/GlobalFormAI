@@ -4,6 +4,19 @@ import networkx as nx
 from pyvis.network import Network
 from pandas.api.types import is_categorical_dtype, is_numeric_dtype
 import requests
+from pathlib import Path
+
+try:
+    # RDKit is optional for this app; if it is not installed, the app should
+    # continue running and show the fallback UI instead of crashing.
+    from rdkit import Chem, DataStructs  # type: ignore[import-not-found]
+    from rdkit.Chem import MACCSkeys  # type: ignore[import-not-found]
+    RDKIT_AVAILABLE = True
+except ImportError:
+    Chem = None
+    DataStructs = None
+    MACCSkeys = None
+    RDKIT_AVAILABLE = False
 
 def main():
     if "dataframes" not in st.session_state:
@@ -21,9 +34,9 @@ def main():
     if "show_expanders" not in st.session_state:
         st.session_state.show_expanders = False
     if "active_tab" not in st.session_state:
-        st.session_state.active_tab = None
+        st.session_state.active_tab = "home"
 
-    st.set_page_config(page_title="Global Health Products", layout="wide")
+    st.set_page_config(page_title="GlobalFormAI", page_icon=Path("files/icon.png"), layout="wide")
 
     introduction = """
         ### Introduction:
@@ -31,7 +44,7 @@ def main():
         This database provides information on drug molecules and products for low-income countries, aiming to assist third-world scientists and manufacturers to develop new products
         and facilitate the employment of bio-enabling formaulations.
     
-        Use the buttons below to explore three applications built using this data:
+        Use the buttons above to explore three applications built using this data.
     """
     st.markdown(
         """
@@ -41,13 +54,22 @@ def main():
             font-size: 2.5em;
             font-weight: bold;
         }
+        .st-key-main_navigation button {
+            font-size: 16;
+        }
         </style>
         """,
         unsafe_allow_html=True
     )
-    st.markdown('<div class="center-title">💊 Global Health Products 💊</div>', unsafe_allow_html=True)
-    st.markdown(introduction)
+    title_image_path = Path("files/title.png")
+    if title_image_path.exists():
+        _, title_column, _ = st.columns([1, 2, 1])
+        with title_column:
+            st.image(str(title_image_path), width="stretch")
+    else:
+        st.markdown('<div class="center-title">💊 GlobalFormAI 💊</div>', unsafe_allow_html=True)
 
+    # Approved Product Database tab
     def explore_database():
         st.markdown("""
         Use the search bar below to see if a particular drug product is captured by our database! Searches are filtered by the product"s
@@ -56,8 +78,75 @@ def main():
         Please note that this interface is intended for illustrative purposes only, and not all data fields are accessible via this interface.
         """)
         def display_tile_interface(active_tab):
-            search_term = st.text_input(f"{active_tab.replace("_", " ").title()} search:")
+            placeholder = "e.g., Abacavir, Ibuprofen" if active_tab == "drug_products" else None
+            search_term = st.text_input(
+                f"{active_tab.replace('_', ' ').title()} search:",
+                placeholder=placeholder,
+                help="Search product details or drug substances in formulated drugs." if active_tab == "drug_products" else None,
+            )
             df = st.session_state.dataframes[active_tab]
+
+            if active_tab == "drug_products":
+                formulated_drugs_df = st.session_state.dataframes["formulated_drugs"]
+                substance_products = formulated_drugs_df[
+                    ["drug_substance", "product_id"]
+                ].dropna(subset=["drug_substance"]).copy()
+                substance_products["drug_substance"] = substance_products[
+                    "drug_substance"
+                ].astype(str).str.strip()
+                substance_products = substance_products[
+                    substance_products["drug_substance"].ne("")
+                ]
+                drug_substances = sorted(
+                    substance_products["drug_substance"].drop_duplicates(),
+                    key=str.casefold,
+                )
+                substances_per_page = 12
+                total_substance_pages = max(
+                    1, (len(drug_substances) + substances_per_page - 1) // substances_per_page
+                )
+                if "drug_substance_page" not in st.session_state:
+                    st.session_state.drug_substance_page = 1
+                st.session_state.drug_substance_page = min(
+                    st.session_state.drug_substance_page, total_substance_pages
+                )
+                substance_start = (st.session_state.drug_substance_page - 1) * substances_per_page
+                page_substances = drug_substances[
+                    substance_start:substance_start + substances_per_page
+                ]
+
+                st.subheader("Drug Substances")
+                num_cols = 4
+                for i in range(0, len(page_substances), num_cols):
+                    cols = st.columns(num_cols)
+                    for j, substance in enumerate(page_substances[i:i + num_cols]):
+                        product_ids = substance_products.loc[
+                            substance_products["drug_substance"].eq(substance), "product_id"
+                        ].dropna().unique()
+                        related_product_names = df.loc[
+                            df["product_id"].isin(product_ids), "product_name"
+                        ].dropna().drop_duplicates()
+                        with cols[j]:
+                            with st.expander(substance, expanded=False):
+                                st.write("**Related Drug Products:**")
+                                if related_product_names.empty:
+                                    st.caption("No related products found.")
+                                else:
+                                    for product_name in related_product_names:
+                                        st.write(product_name)
+
+                substance_controls = st.columns([1, 1])
+                with substance_controls[0]:
+                    prev_next_substance_cols = st.columns([1, 1])
+                    with prev_next_substance_cols[0]:
+                        if st.button("◀", key="prev_substance_page") and st.session_state.drug_substance_page > 1:
+                            st.session_state.drug_substance_page -= 1
+                    with prev_next_substance_cols[1]:
+                        if st.button("▶", key="next_substance_page") and st.session_state.drug_substance_page < total_substance_pages:
+                            st.session_state.drug_substance_page += 1
+                st.caption(
+                    f"Page {st.session_state.drug_substance_page} of {total_substance_pages} drug substance pages"
+                )
             
             # Reset the page number to 1 
             if search_term:
@@ -65,9 +154,28 @@ def main():
             
             # Filter DataFrame 
             if search_term:
-                filtered_df = df[ 
-                    df.apply(lambda row: row.astype(str).str.contains(search_term, case=False).any(), axis=1)
+                product_matches = df[
+                    df.apply(
+                        lambda row: row.astype(str).str.contains(
+                            search_term, case=False, regex=False
+                        ).any(),
+                        axis=1,
+                    )
                 ]
+                if active_tab == "drug_products":
+                    formulated_drugs_df = st.session_state.dataframes["formulated_drugs"]
+                    matching_substances = formulated_drugs_df[
+                        formulated_drugs_df["drug_substance"].astype(str).str.contains(
+                            search_term, case=False, regex=False, na=False
+                        )
+                    ]
+                    related_product_ids = matching_substances["product_id"].dropna().unique()
+                    related_products = df[df["product_id"].isin(related_product_ids)]
+                    filtered_df = pd.concat([product_matches, related_products]).drop_duplicates(
+                        subset=["product_id"]
+                    )
+                else:
+                    filtered_df = product_matches
             else:
                 filtered_df = df
 
@@ -79,7 +187,7 @@ def main():
             page_results = filtered_df.iloc[start_idx:end_idx]
             
             # Make result tiles
-            st.subheader(f"🔍 Search Results for {active_tab.replace("_", " ").title()}:")
+            st.subheader(f"🔍 Search Results for {active_tab.replace('_', ' ').title()}:")
             num_cols = 4 
             for i in range(0, len(page_results), num_cols):
                 cols = st.columns(num_cols)
@@ -115,15 +223,15 @@ def main():
                 product_df = st.session_state.dataframes["drug_products"]
                 product_details = product_df[product_df["product_id"] == product_id].iloc[0]
                 product_info = {
-                    "Product Name": product_details["product_name"],
-                    "WHO Product ID": product_details["who_product_id"],
-                    "Authorization Status": product_details["authorisation_status"],
-                    "Therapeutic Group": product_details["therapeutic_group"],
-                    "Dosage Form": product_details["dosage_form"],
-                    "Route of Administration": product_details["route"],
-                    "Indication": product_details["indication"],
-                    "Authorisation Date": product_details["authorisation_date"],
-                    "Authorisation Holder": product_details["authorisation_holder"]
+                    "Product Name": product_details.get("product_name"),
+                    "WHO Product ID": product_details.get("who_product_id", product_details.get("product_id", "N/A")),
+                    "Authorization Status": product_details.get("authorisation_status"),
+                    "Therapeutic Group": product_details.get("therapeutic_group"),
+                    "Dosage Form": product_details.get("dosage_form"),
+                    "Route of Administration": product_details.get("route"),
+                    "Indication": product_details.get("indication"),
+                    "Authorisation Date": product_details.get("authorisation_date"),
+                    "Authorisation Holder": product_details.get("authorisation_holder")
                 }
                 
                 product_info_df = pd.DataFrame(list(product_info.items()), columns=["Attribute", "Value"])
@@ -134,18 +242,19 @@ def main():
         def display_boolean_row(product_details):
             cols = st.columns(7) 
             boolean_fields = {
-                "Additional Information": product_details["additional"],
-                "Generic": product_details["generic"],
-                "Orphan Drug": product_details["orphan"],
-                "Exceptional Authorization": product_details["exceptional"],
-                "Accelerated Approval": product_details["accelerated"],
-                "Conditional Approval": product_details["conditional"],
-                "Patient Safety": product_details["patient_safety"]
+                "Additional Information": product_details.get("additional", False),
+                "Generic": product_details.get("generic", False),
+                "Orphan Drug": product_details.get("orphan", False),
+                "Exceptional Authorization": product_details.get("exceptional", False),
+                "Accelerated Approval": product_details.get("accelerated", False),
+                "Conditional Approval": product_details.get("conditional", False),
+                "Patient Safety": product_details.get("patient_safety", False)
             }
 
             for idx, (label, value) in enumerate(boolean_fields.items()):
                 with cols[idx]:
                     display_boolean_box(value, label)
+
         # True false boxes
         def display_boolean_box(value, label):
             color = "#28a745" if value else "#dc3545"  
@@ -229,9 +338,11 @@ def main():
                             if pd.notna(value): 
                                 st.write(f"**{display_name}:** {value}", unsafe_allow_html=True)
 
+    # Fetch drug data from ChEMBL API
     def fetch_chembl_data(drug_name=None, smiles=None):
-        """Fetch drug data from ChEMBL API"""
+        """Fetch drug data from ChEMBL API."""
         try:
+            timeout = (5, 30)
             if drug_name:
                 # Use the current molecule search endpoint
                 url = "https://www.ebi.ac.uk/chembl/api/data/molecule/search"
@@ -240,7 +351,7 @@ def main():
                     "limit": 10,
                     "format": "json"
                 }
-                response = requests.get(url, params=params, timeout=10)
+                response = requests.get(url, params=params, timeout=timeout)
                 response.raise_for_status()
                 data = response.json()
                 # search endpoint returns results under 'molecules'
@@ -254,7 +365,7 @@ def main():
                     "limit": 10,
                     "format": "json"
                 }
-                response = requests.get(url, params=params, timeout=10)
+                response = requests.get(url, params=params, timeout=timeout)
                 response.raise_for_status()
                 data = response.json()
                 # Try to handle paged/different response shapes
@@ -264,31 +375,126 @@ def main():
                     return data
                 return []
         except requests.exceptions.RequestException as e:
-            st.error(f"Error fetching data from ChEMBL: {str(e)}")
+            st.warning(f"ChEMBL is temporarily unavailable or slow to respond: {str(e)}")
             return []
 
     def fetch_chembl_compound_details(chembl_id):
-        """Fetch detailed compound information from ChEMBL (molecule resource)"""
+        """Fetch detailed compound information from ChEMBL (molecule resource)."""
         try:
             if not chembl_id:
                 return None
             url = f"https://www.ebi.ac.uk/chembl/api/data/molecule/{chembl_id}.json"
-            response = requests.get(url, timeout=10)
+            response = requests.get(url, timeout=(5, 30))
             response.raise_for_status()
             return response.json()
         except requests.exceptions.RequestException as e:
-            st.error(f"Error fetching compound details from ChEMBL: {str(e)}")
+            st.warning(f"Could not fetch compound details from ChEMBL right now: {str(e)}")
             return None
 
+    def extract_compound_smiles(compound_data=None, fallback=None):
+        """Extract a usable SMILES string from ChEMBL compound details."""
+        if not isinstance(compound_data, dict):
+            return fallback
+
+        structures = compound_data.get("molecule_structures") or {}
+        candidates = [
+            structures.get("canonical_smiles"),
+            structures.get("smiles"),
+            structures.get("standard_smiles"),
+            compound_data.get("canonical_smiles"),
+            compound_data.get("smiles"),
+            compound_data.get("molecule_smiles"),
+            fallback,
+        ]
+
+        for value in candidates:
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    # Tanimoto similarity function using MACCS keys
+    def get_top_similar_products(selected_smiles, top_n=10):
+        """Return the most similar products by Tanimoto similarity using MACCS keys."""
+        if not selected_smiles or not RDKIT_AVAILABLE:
+            return None
+
+        selected_mol = Chem.MolFromSmiles(selected_smiles)
+        if selected_mol is None:
+            return None
+
+        query_fp = MACCSkeys.GenMACCSKeys(selected_mol)
+
+        product_df = st.session_state.dataframes["formulated_drugs"].copy()
+        product_df = product_df[["product_id", "drug_substance", "pss_smiles"]].dropna(subset=["pss_smiles"]).copy()
+        product_df = product_df[product_df["pss_smiles"].astype(str).str.strip() != ""].copy()
+
+        if product_df.empty:
+            return None
+
+        product_df["smiles"] = product_df["pss_smiles"].astype(str).str.strip()
+        product_df = product_df.merge(
+            st.session_state.dataframes["drug_products"][["product_id", "product_name", "dosage_form"]].drop_duplicates(),
+            on="product_id",
+            how="left",
+        )
+
+        excipient_df = st.session_state.dataframes["formulations"].copy()
+        excipient_df = excipient_df[["product_id", "excipient_id"]].dropna(subset=["excipient_id"]).copy()
+        excipient_df = excipient_df.merge(
+            st.session_state.dataframes["excipients"][["excipient_id", "excipient_name"]],
+            on="excipient_id",
+            how="left",
+        )
+        excipient_df = excipient_df.groupby("product_id")["excipient_name"].agg(
+            lambda values: "; ".join(sorted({str(v) for v in values if pd.notna(v) and str(v).strip()}))
+        ).reset_index().rename(columns={"excipient_name": "excipients"})
+
+        product_df = product_df.merge(excipient_df, on="product_id", how="left")
+
+        results = []
+        for _, row in product_df.iterrows():
+            candidate_smiles = row.get("smiles")
+            if not candidate_smiles:
+                continue
+            candidate_mol = Chem.MolFromSmiles(candidate_smiles)
+            if candidate_mol is None:
+                continue
+            candidate_fp = MACCSkeys.GenMACCSKeys(candidate_mol)
+            score = DataStructs.TanimotoSimilarity(query_fp, candidate_fp)
+            results.append({
+                "product_id": row.get("product_id"),
+                "drug_substance": row.get("drug_substance", "N/A"),
+                "product_name": row.get("product_name", "Unknown Product"),
+                "formulation_type": row.get("dosage_form", "N/A"),
+                "excipients": row.get("excipients", "N/A"),
+                "tanimoto_similarity": float(score),
+            })
+
+        if not results:
+            return None
+
+        similarity_df = pd.DataFrame(results)
+        similarity_df = similarity_df.drop_duplicates(subset=["product_id", "product_name"]).sort_values(
+            "tanimoto_similarity",
+            ascending=False,
+        ).head(top_n)
+        similarity_df["tanimoto_similarity"] = similarity_df["tanimoto_similarity"].round(4)
+        return similarity_df.reset_index(drop=True)
+
+    # Extract molecular properties from ChEMBL compound data
     def extract_chembl_properties(compound_data):
         """Extract molecular properties from ChEMBL compound data"""
         if not compound_data:
             return None
         
-        properties = {}
+        properties = {
+            "Molecular Weight": "N/A",
+            "LogP (Crippen)": "N/A",
+        }
+        properties["HB Donors"] = "N/A"
+        properties["HB Acceptors"] = "N/A"
         
         # Extract available properties from ChEMBL data
-        
         def safe_float(value):
                 try:
                     return round(float(value), 2)
@@ -315,10 +521,10 @@ def main():
             )
 
             if props.get("num_h_donors") is not None:
-                properties["HB Donors"] = props.get("num_h_donors")
+                properties["HB Donors"] = props["num_h_donors"]
 
             if props.get("num_h_acceptors") is not None:
-                properties["HB Acceptors"] = props.get("num_h_acceptors")
+                properties["HB Acceptors"] = props["num_h_acceptors"]
 
             properties["TPSA"] = safe_float(
                 props.get("tpsa")
@@ -384,7 +590,7 @@ def main():
             "issues": issues if issues else ["Passes all rules"]
         }
 
-    # Formulation Recommendation
+    # Formulation Recommendation tab
     def formulation_recommendation():
         st.markdown("""
             This tool helps you find recommended formulations based on your drug selection. 
@@ -393,12 +599,12 @@ def main():
         
         st.subheader("🔬 Drug Structure & Properties Analyzer")
         
-        # Create tabs for input method
+        # Formulation Recommendation: search by drug name
         tab1, tab2 = st.tabs(["Search by Drug Name", "Search by SMILES"])
         
         with tab1:
             st.write("**Search for a drug by name in ChEMBL database**")
-            drug_name = st.text_input("Enter drug name:", key="drug_name_input", placeholder="e.g., Aspirin, Ibuprofen")
+            drug_name = st.text_input("Enter Drug Name:", key="drug_name_input", placeholder="e.g., Abacavir, Ibuprofen")
             
             if drug_name:
                 with st.spinner("Searching ChEMBL database..."):
@@ -445,6 +651,7 @@ def main():
                                 f"https://www.ebi.ac.uk/chembl/api/data/image/{chembl_id}.svg",
                                 width=500
                             )
+                            st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
                        
                         with col2:
                             st.subheader("📊 Molecular Properties")
@@ -468,13 +675,48 @@ def main():
                                     st.write(f"**Issues:** {', '.join(lipinski_check['issues'])}")
                             else:
                                 st.warning("No properties available for this compound")
-                        
+
+                        st.markdown("---")
+                        st.subheader("🔍 Molecular Similarity")
+                        selected_smiles = extract_compound_smiles(compound_details, selected_compound.get("smiles"))
+                        similarity_context = (chembl_id, selected_smiles)
+                        has_similarity_result = st.session_state.get("similarity_context") == similarity_context
+                        similar_products = st.session_state.get("similarity_results") if has_similarity_result else None
+                        if similar_products is not None:
+                            st.dataframe(
+                                similar_products[["drug_substance", "product_name", "formulation_type", "excipients", "tanimoto_similarity"]].rename(
+                                    columns={
+                                        "drug_substance": "Drug Substance",
+                                        "product_name": "Product",
+                                        "formulation_type": "Formulation Type",
+                                        "excipients": "Excipients",
+                                        "tanimoto_similarity": "Similarity",
+                                    }
+                                ),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                        elif has_similarity_result:
+                            st.warning("No comparable product structures were found for this molecule.")
+                        else:
+                            if RDKIT_AVAILABLE:
+                                st.info("Click 'Run Similarity Test' to compare this molecule against the product database.")
+                            else:
+                                st.info("Install RDKit to enable Tanimoto similarity calculations.")
+
+                        similarity_button_key = f"run_similarity_{chembl_id}_{pref_name}_{abs(hash(drug_name or 'default'))}"
+                        if st.button("Run Similarity Test", key=similarity_button_key):
+                            st.session_state["similarity_context"] = similarity_context
+                            st.session_state["similarity_results"] = get_top_similar_products(selected_smiles, top_n=10)
+                            st.rerun()
+
                         st.markdown("---")
                         st.write(f"**Drug Name:** {pref_name}")
                         st.write(f"**ChEMBL ID:** {chembl_id}")
                 else:
                     st.warning("No compounds found. Try a different search term.")
         
+        # Formulation Recommendation: search by SMILES
         with tab2:
             st.write("**Enter a SMILES string directly to search ChEMBL**")
             smiles_input = st.text_area("Enter SMILES:", key="smiles_input", placeholder="e.g., CC(=O)Oc1ccccc1C(=O)O", height=80)
@@ -527,6 +769,7 @@ def main():
                                 f"https://www.ebi.ac.uk/chembl/api/data/image/{chembl_id}.svg",
                                 width=500
                             )
+                            st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
                         
                         with col2:
                             st.subheader("📊 Molecular Properties")
@@ -548,144 +791,78 @@ def main():
                                     st.write(f"**Issues:** {', '.join(lipinski_check['issues'])}")
                             else:
                                 st.warning("No properties available for this compound")
-                        
+
+                        st.markdown("---")
+                        st.subheader("🔍 Molecular Similarity")
+                        selected_smiles = extract_compound_smiles(compound_details, selected_compound.get("smiles"))
+                        similarity_context = (chembl_id, selected_smiles)
+                        has_similarity_result = st.session_state.get("similarity_context") == similarity_context
+                        similar_products = st.session_state.get("similarity_results") if has_similarity_result else None
+                        if similar_products is not None:
+                            st.dataframe(
+                                similar_products[["drug_substance", "product_name", "formulation_type", "excipients", "tanimoto_similarity"]].rename(
+                                    columns={
+                                        "drug_substance": "Drug Substance",
+                                        "product_name": "Product",
+                                        "formulation_type": "Formulation Type",
+                                        "excipients": "Excipients",
+                                        "tanimoto_similarity": "Similarity",
+                                    }
+                                ),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                        elif has_similarity_result:
+                            st.warning("No comparable product structures were found for this molecule.")
+                        else:
+                            if RDKIT_AVAILABLE:
+                                st.info("Click 'Run Similarity Test' to compare this molecule against the product database.")
+                            else:
+                                st.info("Install RDKit to enable Tanimoto similarity calculations.")
+
+                        similarity_button_key = f"run_similarity_{chembl_id}_{pref_name}_{abs(hash(smiles_input or 'default'))}"
+                        if st.button("Run Similarity Test", key=similarity_button_key):
+                            st.session_state["similarity_context"] = similarity_context
+                            st.session_state["similarity_results"] = get_top_similar_products(selected_smiles, top_n=10)
+                            st.rerun()
+
                         st.markdown("---")
                         st.write(f"**Drug Name:** {pref_name}")
                         st.write(f"**ChEMBL ID:** {chembl_id}")
                 else:
                     st.warning("No compounds found for this SMILES string. Try a different structure.")
 
-    # Association rules
-    def explore_rules():
-        st.markdown("""
-            This tool allows you to explore association rules for excipient selection in oral tablets. The 
-            table below can be filtered on any field and an **interactive** association network will be automatically generated.
-            The filtered data can be exported by clicking the "download" button at the top right of the table.  Only
-            rules with one antecedent and one consequent are shown for simplicity. 
-            
-            Beneath the table, an **interactive** association network describing the rules is generated. As you can see, graphs with many nodes are difficult to read!
-            For a more interpretable network, reduce the number of rules and excipients by applying search restrictions. Once the number of excipients goes below eight, 
-            bidirectional relationships will be shown in full.
-            """)
-        
-        # Make searchable dataframe
-        def filter_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-            """
-            Adapted from code provided by Streamlit, without handling categorical data.
-            Filters the dataframe based on numerical and text input from the user.
-            """
-            df = df.copy()
-            modification_container = st.container()
-            with modification_container:
-                to_filter_columns = st.multiselect("Filter dataframe on:", df.columns)
-                for column in to_filter_columns:
-                    left, right = st.columns((1, 20))
-                    # Handle numerical columns
-                    if is_numeric_dtype(df[column]):
-                        _min = float(df[column].min())
-                        _max = float(df[column].max())
-                        step = (_max - _min) / 100
-                        user_num_input = right.slider(
-                            f"Values for {column}",
-                            min_value=_min,
-                            max_value=_max,
-                            value=(_min, _max),
-                            step=step,
-                        )
-                        df = df[df[column].between(*user_num_input)]
-                    else:
-                        # Handle text-based columns
-                        user_text_input = right.text_input(
-                            f"Substring or regex in {column}",
-                        )
-                        if user_text_input:
-                            df = df[df[column].astype(str).str.contains(user_text_input.upper())]
-            return df
+    # Formulation Design tab
+    def formulation_design():
+        return
 
-        data_ = st.session_state.dataframes["association_rules"]
-        data_ = data_[["LHS", "RHS", "support", "confidence", "coverage", "lift", "count"]]
-        data_["LHS"] = data_["LHS"].apply(lambda x: str(x).strip("{}").strip())  
-        data_["RHS"] = data_["RHS"].apply(lambda x: str(x).strip("{}").strip())  
-        data_ = data_.rename(columns={"LHS": "antecedent", "RHS": "consequent"})
-        filtered_data = filter_dataframe(data_)
-        st.dataframe(filtered_data)
-        attribute = st.selectbox(
-            "Select edge label:",
-            ["lift", "coverage", "confidence", "support"]
-        )
+    # Main app tab navigation
+    with st.container(horizontal=True, key="main_navigation"):
+        if st.button("Home", icon=":material/home:", help="Home", key="home_navigation", width=100):
+            st.session_state.active_tab = "home"
+        if st.button("Approved Product Database", width="stretch"):
+            st.session_state.active_tab = "drug_products"
+        if st.button("Formulation Recommendation", width="stretch"):
+            st.session_state.active_tab = "formulation_recommendation"
+        if st.button("Formulation Design", width="stretch"):
+            st.session_state.active_tab = "association_rules"
 
-        # Graph with pyvis and networkx
-        G = nx.MultiDiGraph()
-        for _, row in filtered_data.iterrows():
-            G.add_edge(
-                row["antecedent"], row["consequent"],
-                **{attr: row[attr] for attr in ["lift", "coverage", "confidence", "support"]}
-            )
-        net = Network(height="600px", width="800px", bgcolor="white", font_color="black", directed=True)
-        net.from_nx(G)
-        for edge in net.edges:
-            edge["label"] = str(edge[attribute])
-
-        # Physics
-        num_nodes = len(G.nodes)
-        net.set_options(f"""
-            var options = {{
-                "physics": {{
-                    "enabled": {str(num_nodes < 8).lower()},
-                    "barnesHut": {{
-                        "springLength": 200
-                    }}
-                }},
-                "layout": {{
-                    "circualr": true
-                }},
-                "edges": {{
-                    "color": {{
-                        "highlight": "red"
-                    }},
-                    "arrows": {{
-                        "scaleFactor": 0.1
-                    }}
-                }}
-            }}
-        """)
-
-        st.markdown(f"""
-            <div style="text-align: center; margin-top: 20px;">
-                <h5>Currently displaying {len(G.edges)} rules with {len(G.nodes)} excipients.</h5>
-            </div>
-        """, unsafe_allow_html=True)
-        network_html = net.generate_html()
-        st.components.v1.html(network_html, height=600)
-
-    # Three buttons to switch between functionalities
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        with st.container():
-            st.write("")
-            if st.button("Approved Product Database", use_container_width=True):
-                st.session_state.active_tab = "drug_products"
-    with col2:
-        with st.container():
-            st.write("")
-            if st.button("Formulation Recommendation", use_container_width=True):
-                st.session_state.active_tab = "formulation_recommendation"
-    with col3:
-        with st.container():
-            st.write("")
-            if st.button("Formulation Design", use_container_width=True):
-                st.session_state.active_tab = "association_rules"
-
-    if st.session_state.get("active_tab") == "drug_products":
+    # Home tab content
+    if st.session_state.get("active_tab") == "home":
+        st.markdown(introduction)
+    # Approved Product Database tab content
+    elif st.session_state.get("active_tab") == "drug_products":
         explore_database()
+    # Formulation Recommendation tab content
     elif st.session_state.get("active_tab") == "formulation_recommendation":
         formulation_recommendation()
-    elif st.session_state.get("active_tab") == "association_rules":
+    # Formulation Design tab content
+    elif st.session_state.get("active_tab") == "formulation_design":
         explore_rules()
 
     st.markdown("""
         Please note that the data shown in on this page may not be up to date, and should therefore not
-        be used for clinical decision-making. Full code and license available on the GitHub repository.
+        be used for clinical decision-making.
         """)
 
 if __name__ == "__main__":
@@ -695,10 +872,10 @@ if __name__ == "__main__":
 st.markdown("""
 <style>
 body {
-    background-color: midnightblue;
+    background-color: white;
 }
 .stApp {
-    background-color: midnightblue;
+    background-color: white;
 }
 </style>
 """, unsafe_allow_html=True)
