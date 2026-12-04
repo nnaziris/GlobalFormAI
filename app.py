@@ -7,6 +7,7 @@ search and analysis views, and connects selected compounds to the ChEMBL API.
 
 import re
 import json
+import math
 import time
 
 import streamlit as st
@@ -39,6 +40,233 @@ def _fetch_chembl_json(url, params=None):
         time.sleep(1)
     response.raise_for_status()
     return response.json()
+
+
+def _fetch_chembl_molecules(chembl_ids):
+    """Fetch ChEMBL molecule records in batches, indexed by ChEMBL ID."""
+    url = "https://www.ebi.ac.uk/chembl/api/data/molecule.json"
+    molecules_by_id = {}
+    for start in range(0, len(chembl_ids), 100):
+        batch = chembl_ids[start:start + 100]
+        data = _fetch_chembl_json(url, {
+            "molecule_chembl_id__in": ",".join(batch),
+            "limit": len(batch),
+            "format": "json",
+        })
+        molecules = data.get("molecules") if isinstance(data, dict) else None
+        if not isinstance(molecules, list) or any(
+            not isinstance(molecule, dict) for molecule in molecules
+        ):
+            raise ValueError("ChEMBL returned an unexpected candidate-property response.")
+        molecules_by_id.update({
+            molecule["molecule_chembl_id"]: molecule
+            for molecule in molecules
+            if molecule.get("molecule_chembl_id")
+        })
+    return molecules_by_id
+
+
+FORMULATION_PROPERTY_FIELDS = {
+    "Molecular Weight": ("full_mwt", "mw_freebase"),
+    "ALogP": ("alogp",),
+    "Polar Surface Area": ("psa",),
+    "HBA": ("hba",),
+    "HBD": ("hbd",),
+    "#Rotatable Bonds": ("rtb",),
+    "Aromatic Rings": ("aromatic_rings",),
+}
+FORMULATION_DESCRIPTOR_COLUMNS = list(FORMULATION_PROPERTY_FIELDS)
+
+
+def extract_chembl_properties(compound_data):
+    """Return molecular properties from a ChEMBL molecule record."""
+    if not isinstance(compound_data, dict):
+        return None
+    return compound_data.get("molecule_properties") or None
+
+
+def _get_chembl_formulation_descriptors(compound_data):
+    """Extract the seven formulation descriptors provided by ChEMBL."""
+    molecule_properties = extract_chembl_properties(compound_data)
+    if molecule_properties is None:
+        return None
+
+    descriptors = {}
+    for label, fields in FORMULATION_PROPERTY_FIELDS.items():
+        for field in fields:
+            try:
+                value = float(molecule_properties[field])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                descriptors[label] = value
+                break
+    return descriptors if len(descriptors) == len(FORMULATION_DESCRIPTOR_COLUMNS) else None
+
+
+def get_top_similar_products(
+    selected_smiles,
+    formulated_drugs_df,
+    drug_products_df,
+    formulations_df,
+    excipients_df,
+    top_n=10,
+):
+    """Rank formulations by MACCS/Tanimoto similarity."""
+    if not selected_smiles or not RDKIT_AVAILABLE:
+        return None
+    selected_mol = Chem.MolFromSmiles(selected_smiles)
+    if selected_mol is None:
+        return None
+    query_fp = MACCSkeys.GenMACCSKeys(selected_mol)
+
+    products = formulated_drugs_df[
+        ["product_id", "drug_substance", "pss_smiles"]
+    ].dropna(subset=["pss_smiles"]).copy()
+    products["smiles"] = products["pss_smiles"].astype(str).str.strip()
+    products = products[products["smiles"].ne("")]
+    if products.empty:
+        return None
+    products = products.merge(
+        drug_products_df[["product_id", "product_name", "dosage_form"]].drop_duplicates(),
+        on="product_id",
+        how="left",
+    )
+    product_excipients = formulations_df[["product_id", "excipient_id"]].dropna(
+        subset=["excipient_id"]
+    ).merge(
+        excipients_df[["excipient_id", "excipient_name"]],
+        on="excipient_id",
+        how="left",
+    ).groupby("product_id")["excipient_name"].agg(
+        lambda values: "; ".join(
+            sorted({str(value) for value in values if pd.notna(value) and str(value).strip()})
+        )
+    ).rename("excipients")
+    products = products.merge(product_excipients, on="product_id", how="left")
+
+    results = []
+    for row in products.itertuples(index=False):
+        candidate_mol = Chem.MolFromSmiles(row.smiles)
+        if candidate_mol is None:
+            continue
+        results.append({
+            "product_id": row.product_id,
+            "drug_substance": row.drug_substance,
+            "product_name": row.product_name or "Unknown Product",
+            "formulation_type": row.dosage_form or "N/A",
+            "excipients": row.excipients or "N/A",
+            "tanimoto_similarity": float(DataStructs.TanimotoSimilarity(
+                query_fp, MACCSkeys.GenMACCSKeys(candidate_mol)
+            )),
+        })
+    if not results:
+        return None
+    return (
+        pd.DataFrame(results)
+        .drop_duplicates(subset=["product_id", "product_name"])
+        .sort_values("tanimoto_similarity", ascending=False)
+        .head(top_n)
+        .assign(tanimoto_similarity=lambda frame: frame["tanimoto_similarity"].round(4))
+        .reset_index(drop=True)
+    )
+
+
+def get_top_euclidean_formulations(
+    selected_compound_data,
+    formulated_drugs_df,
+    parent_drugs_df,
+    drug_products_df,
+    formulations_df,
+    excipients_df,
+    top_n=10,
+):
+    """Rank known formulations by scaled Euclidean distance and summarize excipients."""
+    query_descriptors = _get_chembl_formulation_descriptors(selected_compound_data)
+    if query_descriptors is None:
+        return None, None
+
+    candidates = formulated_drugs_df[
+        ["product_id", "drug_substance", "parent_drug_id"]
+    ].dropna(subset=["product_id", "parent_drug_id"]).merge(
+        parent_drugs_df[["parent_drug_id", "p_chembl_id"]].drop_duplicates(
+            subset=["parent_drug_id"]
+        ),
+        on="parent_drug_id",
+        how="left",
+    ).merge(
+        drug_products_df[["product_id", "product_name", "dosage_form"]].drop_duplicates(
+            subset=["product_id"]
+        ),
+        on="product_id",
+        how="left",
+    ).rename(columns={"dosage_form": "formulation_type"})
+    candidates["p_chembl_id"] = candidates["p_chembl_id"].astype("string").str.strip()
+    candidates = candidates.dropna(subset=["p_chembl_id"])
+    candidates = candidates[candidates["p_chembl_id"].ne("")]
+    if candidates.empty:
+        return None, None
+
+    molecules_by_id = _fetch_chembl_molecules(
+        sorted(candidates["p_chembl_id"].unique())
+    )
+    descriptors_by_id = {
+        chembl_id: _get_chembl_formulation_descriptors(molecule)
+        for chembl_id, molecule in molecules_by_id.items()
+    }
+    candidates["descriptors"] = candidates["p_chembl_id"].map(descriptors_by_id)
+    candidates = candidates.dropna(subset=["descriptors"]).reset_index(drop=True)
+    if candidates.empty:
+        return None, None
+
+    formulation_excipients = formulations_df[["product_id", "excipient_id"]].dropna(
+        subset=["product_id", "excipient_id"]
+    ).merge(
+        excipients_df[["excipient_id", "excipient_name"]],
+        on="excipient_id",
+        how="left",
+    )
+    excipients_by_product = formulation_excipients.dropna(
+        subset=["excipient_name"]
+    ).groupby("product_id")["excipient_name"].agg(
+        lambda names: sorted(set(names.astype(str).str.strip()) - {""})
+    ).to_dict()
+
+    descriptor_matrix = pd.DataFrame(
+        candidates["descriptors"].tolist(),
+        dtype=float,
+    )
+    descriptor_scales = descriptor_matrix.std(axis=0, ddof=0).replace(0, 1)
+    query_vector = pd.Series(query_descriptors, dtype=float)
+    candidates["euclidean_distance"] = (
+        (descriptor_matrix - query_vector) / descriptor_scales
+    ).pow(2).sum(axis=1).pow(0.5)
+    candidates["excipient_list"] = candidates["product_id"].map(
+        excipients_by_product
+    ).apply(lambda names: names if isinstance(names, list) else [])
+    candidates["excipients"] = candidates["excipient_list"].apply(
+        lambda names: "; ".join(names) or "N/A"
+    )
+    nearest_formulations = candidates.sort_values(
+        ["euclidean_distance", "product_id"]
+    ).drop_duplicates(
+        subset=["product_id", "product_name"]
+    ).head(top_n).reset_index(drop=True)
+    recommended_excipients = nearest_formulations[
+        ["product_id", "euclidean_distance", "excipient_list"]
+    ].explode("excipient_list").dropna(subset=["excipient_list"]).groupby(
+        "excipient_list", as_index=False
+    ).agg(
+        neighboring_formulations=("product_id", "nunique"),
+        closest_formulation_distance=("euclidean_distance", "min"),
+    ).rename(
+        columns={"excipient_list": "excipient"}
+    ).sort_values(
+        ["neighboring_formulations", "closest_formulation_distance", "excipient"],
+        ascending=[False, True, True],
+    ).reset_index(drop=True)
+
+    return nearest_formulations, recommended_excipients
 
 
 def main():
@@ -778,87 +1006,6 @@ def main():
                 return value.strip()
         return None
 
-    # Tanimoto similarity function using MACCS keys
-    def get_top_similar_products(selected_smiles, top_n=10):
-        """Rank database formulations against a molecule using MACCS/Tanimoto similarity."""
-        if not selected_smiles or not RDKIT_AVAILABLE:
-            return None
-
-        # Convert the queried SMILES string into an RDKit fingerprint.
-        selected_mol = Chem.MolFromSmiles(selected_smiles)
-        if selected_mol is None:
-            return None
-
-        query_fp = MACCSkeys.GenMACCSKeys(selected_mol)
-
-        product_df = st.session_state.dataframes["formulated_drugs"].copy()
-        # Remove rows that do not contain usable candidate structures.
-        product_df = product_df[["product_id", "drug_substance", "pss_smiles"]].dropna(subset=["pss_smiles"]).copy()
-        product_df = product_df[product_df["pss_smiles"].astype(str).str.strip() != ""].copy()
-
-        if product_df.empty:
-            return None
-
-        product_df["smiles"] = product_df["pss_smiles"].astype(str).str.strip()
-        product_df = product_df.merge(
-            st.session_state.dataframes["drug_products"][["product_id", "product_name", "dosage_form"]].drop_duplicates(),
-            on="product_id",
-            how="left",
-        )
-
-        excipient_df = st.session_state.dataframes["formulations"].copy()
-        # Aggregate excipients by product so each comparison row has readable ingredients.
-        excipient_df = excipient_df[["product_id", "excipient_id"]].dropna(subset=["excipient_id"]).copy()
-        excipient_df = excipient_df.merge(
-            st.session_state.dataframes["excipients"][["excipient_id", "excipient_name"]],
-            on="excipient_id",
-            how="left",
-        )
-        excipient_df = excipient_df.groupby("product_id")["excipient_name"].agg(
-            lambda values: "; ".join(sorted({str(v) for v in values if pd.notna(v) and str(v).strip()}))
-        ).reset_index().rename(columns={"excipient_name": "excipients"})
-
-        product_df = product_df.merge(excipient_df, on="product_id", how="left")
-
-        results = []
-        # Compare one candidate fingerprint at a time and retain the score.
-        for _, row in product_df.iterrows():
-            candidate_smiles = row.get("smiles")
-            if not candidate_smiles:
-                continue
-            candidate_mol = Chem.MolFromSmiles(candidate_smiles)
-            if candidate_mol is None:
-                continue
-            candidate_fp = MACCSkeys.GenMACCSKeys(candidate_mol)
-            score = DataStructs.TanimotoSimilarity(query_fp, candidate_fp)
-            results.append({
-                "product_id": row.get("product_id"),
-                "drug_substance": row.get("drug_substance", "N/A"),
-                "product_name": row.get("product_name", "Unknown Product"),
-                "formulation_type": row.get("dosage_form", "N/A"),
-                "excipients": row.get("excipients", "N/A"),
-                "tanimoto_similarity": float(score),
-            })
-
-        if not results:
-            return None
-
-        similarity_df = pd.DataFrame(results)
-        # Remove duplicate product entries and keep the highest-ranked molecules.
-        similarity_df = similarity_df.drop_duplicates(subset=["product_id", "product_name"]).sort_values(
-            "tanimoto_similarity",
-            ascending=False,
-        ).head(top_n)
-        similarity_df["tanimoto_similarity"] = similarity_df["tanimoto_similarity"].round(4)
-        return similarity_df.reset_index(drop=True)
-
-    # Extract molecular properties from ChEMBL compound data
-    def extract_chembl_properties(compound_data):
-        """Return the molecular properties in the order provided by ChEMBL."""
-        if not compound_data:
-            return None
-        return compound_data.get("molecule_properties") or None
-
     def get_freebase_name_and_details(selected_name, selected_compound):
         """Resolve a salt form to its parent drug and fetch parent ChEMBL properties."""
         normalized_name = re.sub(r"\s+", " ", str(selected_name or "").strip())
@@ -983,6 +1130,12 @@ def main():
                     parent_properties = drug_properties
                 else:
                     parent_properties = {}
+                recommendation_compound = parent_details or compound_details
+                if _get_chembl_formulation_descriptors(recommendation_compound) is None:
+                    recommendation_compound = compound_details
+                has_valid_recommendation_properties = (
+                    _get_chembl_formulation_descriptors(recommendation_compound) is not None
+                )
 
                 st.subheader(
                     f"Calculated Properties from Parent Drug: {parent_name or 'Unavailable'}"
@@ -1082,6 +1235,25 @@ def main():
                 if has_similarity_result
                 else None
             )
+            st.caption(
+                "Tanimoto similarity compares MACCS fingerprints; scores range from "
+                "0 to 1, with higher scores indicating more shared structural features."
+            )
+            similarity_button_key = (
+                f"run_similarity_{chembl_id}_{pref_name}_{abs(hash(similarity_key_source or 'default'))}"
+            )
+            if st.button("Run Similarity Test", key=similarity_button_key):
+                st.session_state["similarity_context"] = similarity_context
+                st.session_state["similarity_results"] = get_top_similar_products(
+                    selected_smiles,
+                    st.session_state.dataframes["formulated_drugs"],
+                    st.session_state.dataframes["drug_products"],
+                    st.session_state.dataframes["formulations"],
+                    st.session_state.dataframes["excipients"],
+                    top_n=10,
+                )
+                st.rerun()
+
             if similar_products is not None:
                 st.dataframe(
                     similar_products[
@@ -1101,7 +1273,7 @@ def main():
                             "tanimoto_similarity": "Similarity",
                         }
                     ),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
             elif has_similarity_result:
@@ -1111,17 +1283,91 @@ def main():
             else:
                 st.info("Install RDKit to enable Tanimoto similarity calculations.")
 
-            similarity_button_key = (
-                f"run_similarity_{chembl_id}_{pref_name}_{abs(hash(similarity_key_source or 'default'))}"
+            st.markdown("---")
+            st.subheader("🔍 Euclidean Distance")
+            st.caption(
+                "Euclidean distance uses only Molecular Weight, ALogP, Polar Surface "
+                "Area, HBA, HBD, #Rotatable Bonds, and Aromatic Rings; each is scaled "
+                "by its standard deviation across candidate formulations."
             )
-            if st.button("Run Similarity Test", key=similarity_button_key):
-                # Cache both the molecule context and results before rerendering.
-                st.session_state["similarity_context"] = similarity_context
-                st.session_state["similarity_results"] = get_top_similar_products(
-                    selected_smiles,
-                    top_n=10,
-                )
-                st.rerun()
+            recommendation_context = (chembl_id, selected_smiles)
+            recommendation_key = (
+                "run_excipient_recommendation_"
+                f"{chembl_id}_{abs(hash(similarity_key_source or 'default'))}"
+            )
+            if st.button(
+                "Run Nearest Neighbor Test",
+                key=recommendation_key,
+                disabled=not has_valid_recommendation_properties,
+            ):
+                state = {"context": recommendation_context}
+                try:
+                    state["results"] = get_top_euclidean_formulations(
+                        recommendation_compound,
+                        st.session_state.dataframes["formulated_drugs"],
+                        st.session_state.dataframes["parent_drugs"],
+                        st.session_state.dataframes["drug_products"],
+                        st.session_state.dataframes["formulations"],
+                        st.session_state.dataframes["excipients"],
+                    )
+                except requests.exceptions.Timeout:
+                    state["error"] = (
+                        "ChEMBL did not respond in time loading candidate properties."
+                    )
+                except requests.exceptions.RequestException as error:
+                    state["error"] = f"Could not load candidate properties: {error}"
+                except ValueError as error:
+                    state["error"] = str(error)
+                st.session_state["excipient_recommendation"] = state
+
+            state = st.session_state.get("excipient_recommendation", {})
+            if state.get("context") == recommendation_context:
+                if "error" in state:
+                    st.error(state["error"])
+                else:
+                    nearest_formulations, recommended_excipients = state["results"]
+                    if nearest_formulations is None:
+                        st.warning("No formulations with all seven ChEMBL descriptors were found.")
+                    else:
+                        st.dataframe(
+                            nearest_formulations[
+                                [
+                                    "drug_substance",
+                                    "product_name",
+                                    "formulation_type",
+                                    "excipients",
+                                    "euclidean_distance",
+                                ]
+                            ].rename(
+                                columns={
+                                    "drug_substance": "Drug Substance",
+                                    "product_name": "Product",
+                                    "formulation_type": "Formulation Type",
+                                    "euclidean_distance": "Euclidean Distance",
+                                    "excipients": "Excipients",
+                                }
+                            ),
+                            width="stretch",
+                            hide_index=True,
+                        )
+                        if recommended_excipients.empty:
+                            st.info("No excipients were listed for the nearest formulations.")
+                        else:
+                            st.dataframe(
+                                recommended_excipients.rename(
+                                    columns={
+                                        "excipient": "Excipient",
+                                        "neighboring_formulations": "Neighboring Formulations",
+                                        "closest_formulation_distance": "Closest Formulation Distance",
+                                    }
+                                ),
+                                width="stretch",
+                                hide_index=True,
+                            )
+            elif has_valid_recommendation_properties:
+                st.info("Click the button to compare formulations using ChEMBL descriptors.")
+            else:
+                st.warning("ChEMBL must provide all seven descriptors for this molecule.")
 
             st.markdown("---")
             st.write(f"**Drug Name:** {pref_name}")
