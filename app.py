@@ -7,6 +7,7 @@ search and analysis views, and connects selected compounds to the ChEMBL API.
 
 import re
 import json
+import time
 
 import streamlit as st
 import pandas as pd
@@ -30,7 +31,12 @@ except ImportError:
 @st.cache_data(ttl=3600, max_entries=128, show_spinner=False)
 def _fetch_chembl_json(url, params=None):
     """Fetch and cache a successful JSON response from ChEMBL."""
-    response = requests.get(url, params=params, timeout=(5, 30))
+    retryable_statuses = {500, 502, 503, 504}
+    for attempt in range(2):
+        response = requests.get(url, params=params, timeout=(5, 30))
+        if response.status_code not in retryable_statuses or attempt == 1:
+            break
+        time.sleep(1)
     response.raise_for_status()
     return response.json()
 
@@ -848,113 +854,64 @@ def main():
 
     # Extract molecular properties from ChEMBL compound data
     def extract_chembl_properties(compound_data):
-        """Normalize molecular descriptors returned by ChEMBL into display values."""
+        """Return the molecular properties in the order provided by ChEMBL."""
         if not compound_data:
             return None
-        
-        properties = {
-            "Molecular Weight": "N/A",
-            "LogP (Crippen)": "N/A",
-        }
-        properties["HB Donors"] = "N/A"
-        properties["HB Acceptors"] = "N/A"
-        
-        # Extract available properties from ChEMBL data
-        def safe_float(value):
-                # Convert numeric API fields safely, showing N/A for bad or missing values.
-                try:
-                    return round(float(value), 2)
-                except (TypeError, ValueError):
-                    return "N/A"
+        return compound_data.get("molecule_properties") or None
 
-        if "molecule_properties" in compound_data:
-            props = compound_data["molecule_properties"]
-           
-            properties["Molecular Weight"] = safe_float(
-                props.get("mw_freebase")
+    def get_freebase_name_and_details(selected_name, selected_compound):
+        """Resolve a salt form to its parent drug and fetch parent ChEMBL properties."""
+        normalized_name = re.sub(r"\s+", " ", str(selected_name or "").strip())
+        normalized_key = normalized_name.casefold()
+
+        parent_name = None
+        formulated_drugs_df = st.session_state.dataframes["formulated_drugs"]
+
+        # Prefer the application's curated drug-substance relationship.
+        for _, row in formulated_drugs_df.iterrows():
+            drug_substance = str(row.get("drug_substance", "")).strip()
+            actives_by_dose = str(row.get("actives_by_dose", "")).strip()
+            if drug_substance.casefold() == normalized_key:
+                candidates = [
+                    candidate.strip()
+                    for candidate in actives_by_dose.replace(";", ",").split(",")
+                    if candidate.strip()
+                ]
+                if candidates:
+                    parent_name = candidates[0]
+                    break
+
+        # Fall back to removing a common salt/solvate suffix from the name.
+        if parent_name is None:
+            salt_suffix = (
+                r"\s+(?:sulfate|hydrochloride|hydrobromide|mesylate|maleate|"
+                r"tartrate|succinate|citrate|acetate|phosphate|besylate|"
+                r"tosylate|fumarate|napsilate|hydrogen sulfate|hemihydrate|"
+                r"dihydrate|hydrate|ethanolate|sodium|potassium|calcium)\b.*$"
             )
+            stripped_name = re.sub(salt_suffix, "", normalized_name, flags=re.I).strip()
+            if stripped_name and stripped_name.casefold() != normalized_key:
+                parent_name = stripped_name
 
-            properties["LogP (Crippen)"] = safe_float(
-                props.get("alogps")
-            )
+        if parent_name is None:
+            return None, None
 
-            properties["CX LogP"] = safe_float(
-                props.get("cx_logp")
-            )
+        compounds = fetch_chembl_data(drug_name=parent_name)
+        if not compounds:
+            return parent_name, None
 
-            properties["CX LogD7.4"] = safe_float(
-                props.get("cx_logd")
-            )
+        preferred = [
+            compound for compound in compounds
+            if str(compound.get("pref_name", "")).strip().casefold()
+            == parent_name.casefold()
+        ]
+        parent_compound = preferred[0] if preferred else compounds[0]
+        parent_chembl_id = parent_compound.get("molecule_chembl_id")
+        if not parent_chembl_id:
+            return parent_name, None
 
-            if props.get("num_h_donors") is not None:
-                properties["HB Donors"] = props["num_h_donors"]
-
-            if props.get("num_h_acceptors") is not None:
-                properties["HB Acceptors"] = props["num_h_acceptors"]
-
-            properties["TPSA"] = safe_float(
-                props.get("tpsa")
-            )
-
-        if "molecule_chembl_id" in compound_data:
-            properties["image_url"] = (
-                f"https://www.ebi.ac.uk/chembl/api/data/image/"
-                f"{compound_data['molecule_chembl_id']}.svg"
-            )
-              
-        # Add image URL if available
-        if "image_file" in compound_data:
-            properties["image_url"] = f"https://www.ebi.ac.uk/chembl/api/data/image/{compound_data['molecule_chembl_id']}.svg"
-        
-        return properties if properties else None
-
-    def get_lipinski_compliance(descriptors):
-        """Count violations of Lipinski's Rule of 5 and summarize the result."""
-        if not descriptors:
-            return None
-        
-        violations = 0
-        issues = []
-        
-        # Extract numeric values for comparison
-        mw = descriptors.get("Molecular Weight")
-        logp = descriptors.get("LogP (Crippen)")
-        hbd = descriptors.get("HB Donors")
-        hba = descriptors.get("HB Acceptors")
-        
-        try:
-            if mw and float(mw) > 500:
-                violations += 1
-                issues.append("MW > 500")
-        except (ValueError, TypeError):
-            pass
-        
-        try:
-            if logp and logp != "N/A" and float(logp) > 5:
-                violations += 1
-                issues.append("LogP > 5")
-        except (ValueError, TypeError):
-            pass
-        
-        try:
-            if hbd and int(hbd) > 5:
-                violations += 1
-                issues.append("HBD > 5")
-        except (ValueError, TypeError):
-            pass
-        
-        try:
-            if hba and int(hba) > 10:
-                violations += 1
-                issues.append("HBA > 10")
-        except (ValueError, TypeError):
-            pass
-        
-        return {
-            "violations": violations,
-            "passes": violations <= 1,
-            "issues": issues if issues else ["Passes all rules"]
-        }
+        parent_details = fetch_chembl_compound_details(parent_chembl_id)
+        return parent_name, parent_details
 
     # Formulation Recommendation tab
     def formulation_recommendation():
@@ -969,7 +926,7 @@ def main():
 
         def display_compound_details(compound_details, selected_compound, chembl_id, pref_name, similarity_key_source):
             # Shared renderer for either search method: structure, properties,
-            # Lipinski summary, and stored similarity results.
+            # ChEMBL Rule of 5 status, and stored similarity results.
             st.markdown("---")
             col1, col2 = st.columns([1, 1])
 
@@ -995,34 +952,118 @@ def main():
                 st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
 
             with col2:
-                # Convert API molecular descriptors into a Streamlit table.
-                st.subheader("📊 Molecular Properties")
-                properties = extract_chembl_properties(compound_details)
-
-                if properties:
-                    display_props = {k: v for k, v in properties.items() if k != "image_url"}
-                    prop_df = pd.DataFrame(
-                        list(display_props.items()),
-                        columns=["Property", "Value"],
+                st.subheader("📊 Molecular Weight of the Drug")
+                drug_properties = extract_chembl_properties(compound_details) or {}
+                drug_molecular_weight = drug_properties.get("full_mwt")
+                if drug_molecular_weight is None:
+                    drug_molecular_weight = drug_properties.get("mw_freebase")
+                st.table(
+                    pd.DataFrame(
+                        [
+                            (
+                                "Molecular Weight of the drug",
+                                drug_molecular_weight
+                                if drug_molecular_weight is not None
+                                else "N/A",
+                                "Molecular weight of the selected drug form, including its salt or solvate where applicable.",
+                            )
+                        ],
+                        columns=["Property", "Value", "Meaning"],
                     )
-                    st.table(prop_df)
+                )
 
-                    lipinski_check = get_lipinski_compliance(properties)
-                    if lipinski_check:
-                        st.markdown("---")
-                        if lipinski_check["passes"]:
+                parent_name, parent_details = get_freebase_name_and_details(
+                    pref_name,
+                    selected_compound,
+                )
+                if parent_details:
+                    parent_properties = extract_chembl_properties(parent_details) or {}
+                elif parent_name is None:
+                    parent_name = pref_name
+                    parent_properties = drug_properties
+                else:
+                    parent_properties = {}
+
+                st.subheader(
+                    f"Calculated Properties from Parent Drug: {parent_name or 'Unavailable'}"
+                )
+                descriptions = {
+                    "Molecular Weight": "Molecular weight of the parent-drug molecule.",
+                    "ALogP": (
+                        "Calculated logarithm of the octanol/water partition "
+                        "coefficient; an estimate of lipophilicity."
+                    ),
+                    "#Rotatable Bonds": "Number of rotatable bonds.",
+                    "Polar Surface Area": "Polar surface area (PSA), in square angstroms.",
+                    "HBA": "Number of hydrogen-bond acceptors.",
+                    "HBD": "Number of hydrogen-bond donors.",
+                    "#RO5 Violations": "Number of Lipinski Rule of 5 violations reported by ChEMBL.",
+                    "Aromatic Rings": "Number of aromatic rings in the molecule.",
+                    "Heavy Atoms": "Number of non-hydrogen atoms.",
+                    "QED Weighted": (
+                        "Weighted Quantitative Estimate of Drug-likeness (QED) "
+                        "score; higher values indicate greater drug-likeness."
+                    ),
+                    "Np Likeness Score": "Score estimating similarity to known natural products.",
+                }
+                parent_property_fields = [
+                    ("Molecular Weight", "full_mwt", "mw_freebase"),
+                    ("ALogP", "alogp", None),
+                    ("#Rotatable Bonds", "rtb", None),
+                    ("Polar Surface Area", "psa", None),
+                    ("HBA", "hba", None),
+                    ("HBD", "hbd", None),
+                    ("#RO5 Violations", "num_ro5_violations", None),
+                    ("Aromatic Rings", "aromatic_rings", None),
+                    ("Heavy Atoms", "heavy_atoms", None),
+                    ("QED Weighted", "qed_weighted", None),
+                    ("Np Likeness Score", "np_likeness_score", None),
+                ]
+                if parent_properties:
+                    property_rows = []
+                    for label, field, fallback_field in parent_property_fields:
+                        value = parent_properties.get(field)
+                        if value is None and fallback_field:
+                            value = parent_properties.get(fallback_field)
+                        property_rows.append(
+                            (
+                                label,
+                                "N/A" if value is None else value,
+                                descriptions[label],
+                            )
+                        )
+                    st.table(
+                        pd.DataFrame(
+                            property_rows,
+                            columns=["Property", "Value", "Meaning"],
+                        )
+                    )
+
+                    ro5_violations = parent_properties.get("num_ro5_violations")
+                    try:
+                        ro5_violation_count = float(ro5_violations)
+                    except (TypeError, ValueError):
+                        ro5_violation_count = None
+
+                    if ro5_violation_count is not None:
+                        if ro5_violation_count <= 1:
                             st.success(
-                                f"✅ Passes Lipinski's Rule of 5 "
-                                f"({lipinski_check['violations']} violation(s))"
+                                "✅ Passes ChEMBL's Rule of 5 "
+                                f"({ro5_violations} violation(s))"
                             )
                         else:
                             st.warning(
-                                f"⚠️ Violates Lipinski's Rule of 5 "
-                                f"({lipinski_check['violations']} violation(s))"
+                                "⚠️ Fails ChEMBL's Rule of 5 "
+                                f"({ro5_violations} violation(s))"
                             )
-                        st.write(f"**Issues:** {', '.join(lipinski_check['issues'])}")
+                    else:
+                        st.info("ChEMBL Rule of 5 status is unavailable for this molecule.")
+                elif parent_name:
+                    st.warning(
+                        f"Could not retrieve calculated properties for parent drug {parent_name}."
+                    )
                 else:
-                    st.warning("No properties available for this compound")
+                    st.warning("Could not identify the parent drug for calculated properties.")
 
             st.markdown("---")
             # Reuse a cached similarity result only for the exact molecule and SMILES
